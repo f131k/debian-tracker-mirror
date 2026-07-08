@@ -2,8 +2,8 @@ name: Mirror Debian Security Tracker
 
 on:
   schedule:
-    # Каждые 24 часа: 12:00 UTC
-    - cron: '0 12 * * *'
+    # Каждые 6 часов: 00:00, 06:00, 12:00, 18:00 UTC
+    - cron: '0 0,6,12,18 * * *'
   workflow_dispatch:
     inputs:
       force:
@@ -12,7 +12,7 @@ on:
         default: false
 
 permissions:
-  contents: write  # нужно для создания релизов
+  contents: write
 
 jobs:
   mirror:
@@ -32,7 +32,6 @@ jobs:
           SIZE=$(wc -c < tracker_raw.json)
           echo "Размер JSON: $(( SIZE / 1024 / 1024 )) MB"
 
-          # Минимальная проверка структуры
           python3 -c "
           import json, sys
           with open('tracker_raw.json') as f:
@@ -44,24 +43,63 @@ jobs:
           assert cve_count > 1000, 'Слишком мало CVE — возможно повреждённый файл'
           "
 
-      - name: Сжать и посчитать хэш
+      - name: Скачать debsecan release файлы
         run: |
+          echo "Скачивание debsecan/release/1/bookworm..."
+          curl -fsSL \
+            --retry 3 --retry-delay 10 \
+            -o debsecan_bookworm_raw \
+            "https://security-tracker.debian.org/tracker/debsecan/release/1/bookworm"
+          echo "Размер: $(wc -c < debsecan_bookworm_raw) bytes"
+
+          echo "Скачивание debsecan/release/1/trixie..."
+          curl -fsSL \
+            --retry 3 --retry-delay 10 \
+            -o debsecan_trixie_raw \
+            "https://security-tracker.debian.org/tracker/debsecan/release/1/trixie"
+          echo "Размер: $(wc -c < debsecan_trixie_raw) bytes"
+
+          # Минимальная проверка — файлы не пустые
+          [ -s debsecan_bookworm_raw ] || { echo "debsecan bookworm пустой!"; exit 1; }
+          [ -s debsecan_trixie_raw ]   || { echo "debsecan trixie пустой!";   exit 1; }
+
+      - name: Сжать и сформировать имя релиза
+        run: |
+          BACKDATED=$(date -u -d '25 hours ago' +%Y%m%d%H%M.%S)
+
+          # tracker.json.gz
           gzip -9 -c tracker_raw.json > tracker.json.gz
+          touch -t "$BACKDATED" tracker.json.gz
+          echo "mtime tracker.json.gz:         $(stat -c '%y' tracker.json.gz)"
+
+          # debsecan_bookworm.gz
+          gzip -9 -c debsecan_bookworm_raw > debsecan_bookworm.gz
+          touch -t "$BACKDATED" debsecan_bookworm.gz
+          echo "mtime debsecan_bookworm.gz:    $(stat -c '%y' debsecan_bookworm.gz)"
+
+          # debsecan_trixie.gz
+          gzip -9 -c debsecan_trixie_raw > debsecan_trixie.gz
+          touch -t "$BACKDATED" debsecan_trixie.gz
+          echo "mtime debsecan_trixie.gz:      $(stat -c '%y' debsecan_trixie.gz)"
+
           HASH=$(sha256sum tracker.json.gz | cut -d' ' -f1)
-          echo "SHA256: $HASH"
-          echo "TRACKER_HASH=${HASH:0:12}" >> $GITHUB_ENV
-          echo "TRACKER_HASH_FULL=$HASH" >> $GITHUB_ENV
+          echo "SHA256 tracker: $HASH"
+
+          # Тег: tracker-YYYY-MM-DD-HHMM-UTC (время в UTC, без хэша)
+          echo "TRACKER_TAG=tracker-$(date -u +%Y-%m-%d-%H%M)-UTC" >> $GITHUB_ENV
           echo "TRACKER_DATE=$(date -u +%Y-%m-%d)" >> $GITHUB_ENV
           echo "TRACKER_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
-          ls -lh tracker.json.gz
+          echo "TRACKER_HASH_FULL=$HASH" >> $GITHUB_ENV
+
+          ls -lh tracker.json.gz debsecan_bookworm.gz debsecan_trixie.gz
 
       - name: Проверить — изменились ли данные
         id: check_change
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Получить хэш из последнего релиза (если есть)
-          PREV_HASH=$(gh release view latest \
+          # Получить хэш из предыдущего релиза с таким же тегом (если есть)
+          PREV_HASH=$(gh release view "${{ env.TRACKER_TAG }}" \
             --repo "${{ github.repository }}" \
             --json body \
             --jq '.body' 2>/dev/null \
@@ -74,64 +112,39 @@ jobs:
             echo "Данные не изменились, пропускаем релиз"
             echo "changed=false" >> $GITHUB_OUTPUT
           else
-            echo "Данные изменились, создаём релиз"
+            echo "Данные изменились, создаём/обновляем релиз ${{ env.TRACKER_TAG }}"
             echo "changed=true" >> $GITHUB_OUTPUT
           fi
 
-      - name: Создать GitHub Release с asset
+      - name: Создать или обновить GitHub Release
         if: steps.check_change.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="tracker-${{ env.TRACKER_DATE }}-${{ env.TRACKER_HASH }}"
+          TAG="${{ env.TRACKER_TAG }}"
 
-          # Удалить тег если уже существует (при force-запуске)
+          # Удалить существующий релиз с этим тегом если есть
           gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
 
           gh release create "$TAG" \
             --repo "${{ github.repository }}" \
-            --title "Debian Security Tracker ${{ env.TRACKER_DATE }}" \
+            --title "Debian Security Tracker $TAG" \
             --notes "$(cat <<EOF
           Автоматическое зеркало Debian Security Tracker
 
           updated: ${{ env.TRACKER_TS }}
           sha256: ${{ env.TRACKER_HASH_FULL }}
 
-          Файл: tracker.json.gz (gzip, JSON)
-          Источник: https://security-tracker.debian.org/tracker/data/json
+          Файлы:
+            tracker.json.gz       — полный JSON трекера
+            debsecan_bookworm.gz  — debsecan release/1/bookworm
+            debsecan_trixie.gz    — debsecan release/1/trixie
+
+          Источник: https://security-tracker.debian.org/
           EOF
           )" \
-            tracker.json.gz
+            tracker.json.gz \
+            debsecan_bookworm.gz \
+            debsecan_trixie.gz
 
           echo "Релиз создан: $TAG"
-
-      - name: Обновить тег 'latest'
-        if: steps.check_change.outputs.changed == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Пересоздать floating-тег 'latest' указывающий на свежий релиз
-          gh release delete latest \
-            --repo "${{ github.repository }}" --yes 2>/dev/null || true
-
-          TAG="tracker-${{ env.TRACKER_DATE }}-${{ env.TRACKER_HASH }}"
-
-          gh release create latest \
-            --repo "${{ github.repository }}" \
-            --title "latest (Debian Security Tracker ${{ env.TRACKER_DATE }})" \
-            --latest \
-            --notes "$(cat <<EOF
-          Последнее зеркало Debian Security Tracker (floating tag).
-
-          updated: ${{ env.TRACKER_TS }}
-          sha256: ${{ env.TRACKER_HASH_FULL }}
-
-          Скачать:
-            curl -fsSL https://github.com/${{ github.repository }}/releases/download/latest/tracker.json.gz | gunzip > tracker.json
-
-          Реальный тег этой версии: $TAG
-          EOF
-          )" \
-            tracker.json.gz
-
-          echo "Тег 'latest' обновлён"
